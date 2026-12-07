@@ -1,0 +1,300 @@
+# ==============================================================================
+# AFL-2 MICROSERVICE DEVELOPMENT - DOCKER COMPOSE (docker-compose.yml)
+# ==============================================================================
+# Catatan Penting:
+# File `docker-compose.yml` (sering disebut juga compose YAML / `docker.yaml`)
+# adalah blueprint deklaratif untuk membangun, menghubungkan, dan menjalankan
+# seluruh arsitektur microservice secara otomatis dalam 1 perintah:
+#   docker compose up -d --build
+#
+# Arsitektur Microservice yang dibangun di file ini:
+#   [Browser User :8082]
+#          │
+#          ▼
+#   [afl2-lb] (Nginx Load Balancer - Image 3)
+#       ├──► [afl2-web1 :3000] (Node.js Web App - Image 2)
+#       └──► [afl2-web2 :3000] (Node.js Web App - Image 2)
+#                 │
+#                 ▼  (Komunikasi internal via Docker Network: afl2-network)
+#            [afl2-db :4000] (SQLite SQL Database Server - Image 1)
+#                 │
+#                 ├──► ./data/sqllite:/data/sqllite  (Bind Mount -> folder lokal AFL2)
+#                 └──► sqlite_backup:/data/backup    (Docker Named Volume)
+# ==============================================================================
+
+# ------------------------------------------------------------------------------
+# BAGIAN 1: SERVICES (Daftar Container/Microservice yang Akan Dijalankan)
+# ------------------------------------------------------------------------------
+# `services:` mendefinisikan setiap container yang membentuk aplikasi.
+services:
+
+  # ============================================================================
+  # SERVICE 1: DATABASE SQLITE (db) -> Memenuhi syarat "1 Image untuk Database"
+  # ============================================================================
+  db:
+    # `build`: Memberitahu Docker untuk mem-build image sendiri dari Dockerfile
+    # yang berada di folder `./db`. (Memenuhi syarat Dockerfile)
+    build:
+      context: ./db
+      dockerfile: Dockerfile
+
+    # `image`: Memberikan nama dan tag pada image hasil build agar mudah dikenali
+    # saat dicek dengan `docker images`.
+    image: afl2-sqlite-db:latest
+
+    # `container_name`: Nama tetap container agar mudah dipanggil lewat jaringan
+    # internal Docker (DNS hostname: `afl2-db`) maupun saat debugging CLI.
+    container_name: afl2-db
+
+    # `environment`: Variabel konfigurasi yang dikirim ke dalam container.
+    # Menetapkan lokasi database SQLite tepat di `/data/sqllite/users.db`.
+    environment:
+      - PORT=4000
+      - DB_DIR=/data/sqllite
+      - DB_FILE=/data/sqllite/users.db
+      - BACKUP_DIR=/data/backup
+
+    # `volumes`: Menghubungkan penyimpanan container agar data TIDAK HILANG saat
+    # container di-restart atau dihapus. (Memenuhi syarat Docker Volume & storage /data/sqllite)
+    # 1) `./data/sqllite:/data/sqllite` (Bind Mount):
+    #    Folder `./data/sqllite` di folder project AFL2 ini dihubungkan langsung ke
+    #    `/data/sqllite` di dalam container. File `users.db` bisa dilihat langsung di laptop!
+    # 2) `sqlite_backup:/data/backup` (Named Docker Volume):
+    #    Volume resmi yang dikelola oleh Docker Engine (`docker volume ls`) untuk
+    #    menyimpan salinan cadangan otomatis database (`users-backup.db`).
+    volumes:
+      - ./data/sqllite:/data/sqllite
+      - sqlite_backup:/data/backup
+
+    # `networks`: Memasukkan container database ke dalam jaringan virtual privat
+    # `afl2-network`. Perhatikan kita TIDAK memakai `ports:` di sini supaya
+    # database aman dan hanya bisa diakses dari dalam jaringan Docker (tidak dari internet/host).
+    networks:
+      - afl2-network
+
+    # `healthcheck`: Pemeriksaan otomatis oleh Docker untuk memastikan server
+    # database SQLite sudah benar-benar siap menerima koneksi sebelum web dinyalakan.
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:4000/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+      start_period: 3s
+
+    # `restart`: Kebijakan restart otomatis. `unless-stopped` membuat container
+    # otomatis hidup kembali jika crash atau komputer restart (kecuali dihentikan manual).
+    restart: unless-stopped
+
+  # ============================================================================
+  # SERVICE 2A: WEB APPLICATION REPLIKA 1 (web1) -> "1 Image untuk Web"
+  # ============================================================================
+  web1:
+    # Dibuild menggunakan Dockerfile di folder `./web`
+    build:
+      context: ./web
+      dockerfile: Dockerfile
+
+    # Memakai nama image yang sama (`afl2-web:latest`) untuk kedua replika web
+    image: afl2-web:latest
+
+    # Nama unik container replika pertama
+    container_name: afl2-web1
+
+    # `environment`:
+    # - DB_URL: Mengarah ke `http://afl2-db:4000` (nama container/service database
+    #   yang otomatis diterjemahkan oleh Docker DNS di `afl2-network`).
+    # - INSTANCE_NAME: Identitas container (`web-1`) untuk pembuktian Load Balancer.
+    # - SESSION_SECRET: Kunci cookie login yang sama antara web1 & web2 agar user
+    #   tetap ter-login walaupun request berpindah antar-container.
+    environment:
+      - PORT=3000
+      - DB_URL=http://afl2-db:4000
+      - INSTANCE_NAME=web-1
+      - SESSION_SECRET=afl2-microservice-secret-key
+
+    # `depends_on`: Mengatur urutan start container. `web1` baru akan dijalankan
+    # setelah container `db` berstatus `healthy` (siap melayani).
+    depends_on:
+      db:
+        condition: service_healthy
+
+    # Terhubung ke jaringan internal yang sama dengan database dan load balancer
+    networks:
+      - afl2-network
+
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+      start_period: 3s
+
+    restart: unless-stopped
+
+  # ============================================================================
+  # SERVICE 2B: WEB APPLICATION REPLIKA 2 (web2) -> Untuk Load Balancing
+  # ============================================================================
+  # Menjalankan container web kedua dari image `afl2-web:latest` yang sama.
+  # Tujuannya agar Nginx Load Balancer bisa membagi beban trafik secara bergantian
+  # (Round Robin) antara `afl2-web1` dan `afl2-web2`.
+  web2:
+    build:
+      context: ./web
+      dockerfile: Dockerfile
+    image: afl2-web:latest
+    container_name: afl2-web2
+    environment:
+      - PORT=3000
+      - DB_URL=http://afl2-db:4000
+      - INSTANCE_NAME=web-2
+      - SESSION_SECRET=afl2-microservice-secret-key
+    depends_on:
+      db:
+        condition: service_healthy
+    networks:
+      - afl2-network
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+      start_period: 3s
+    restart: unless-stopped
+
+  # ============================================================================
+  # SERVICE 3: LOAD BALANCER NGINX (lb) -> Memenuhi syarat "Ada Load Balancer"
+  # ============================================================================
+  lb:
+    # Dibuild dari `./nginx/Dockerfile` yang menyalin konfigurasi `nginx.conf`
+    build:
+      context: ./nginx
+      dockerfile: Dockerfile
+    image: afl2-nginx-lb:latest
+    container_name: afl2-lb
+
+    # `ports`: Membuka akses dari komputer host ke container Load Balancer.
+    # Format: "HOST_PORT:CONTAINER_PORT"
+    # Artinya: Mengakses `http://localhost:8082` di browser laptop akan diteruskan
+    # ke port `80` milik container Nginx Load Balancer, lalu dibagi ke web1 & web2.
+    # (Port 8082 dipilih agar tidak bentrok dengan port 8080/8081 dari tugas AFL-1).
+    ports:
+      - "8082:80"
+
+    # Load balancer menunggu kedua container web (`web1` dan `web2`) siap dulu
+    depends_on:
+      web1:
+        condition: service_healthy
+      web2:
+        condition: service_healthy
+
+    # Berada di jaringan yang sama agar Nginx bisa menghubungi `afl2-web1:3000`
+    # dan `afl2-web2:3000` lewat nama hostname container.
+    networks:
+      - afl2-network
+
+    restart: unless-stopped
+
+# ------------------------------------------------------------------------------
+# BAGIAN 2: NETWORKS (Jaringan Virtual Internal Docker) -> Score 10
+# ------------------------------------------------------------------------------
+# `networks:` menciptakan jaringan bridge privat bernama `afl2-network`.
+# Fungsinya:
+# 1) Mengisolasi komunikasi container dari jaringan luar.
+# 2) Menyediakan fitur Docker Embedded DNS, sehingga container `web1` bisa
+#    memanggil `http://afl2-db:4000` tanpa perlu menghafal IP address container.
+networks:
+  afl2-network:
+    name: afl2-network
+    driver: bridge
+
+# ------------------------------------------------------------------------------
+# BAGIAN 3: VOLUMES (Penyimpanan Persisten Docker) -> Score 10
+# ------------------------------------------------------------------------------
+# `volumes:` mendaftarkan Named Volume ke Docker Engine (`docker volume ls`).
+# Fungsinya menjaga data tetap aman di storage Docker meskipun container dihapus.
+# Sementara file SQLite utama (`users.db`) juga di-bind ke `./data/sqllite` agar
+# terlihat langsung di folder project AFL2 ini.
+volumes:
+  sqlite_backup:
+    name: afl2-sqlite-backup
+    driver: local
+
+
+# ==============================================================================
+# BAGIAN 4: ALTERNATIF MENJALANKAN 1-BY-1 VIA DOCKER CLI (TANPA DOCKER COMPOSE)
+# ==============================================================================
+# Jika ingin mempraktekkan atau membangun satu per satu lewat terminal CLI
+# (PowerShell / Bash) tanpa `docker compose`, jalankan perintah berurutan ini
+# dari dalam folder `AFL2`:
+#
+# --- LANGKAH 1: Membuat Docker Network (Score 10) ---
+#   docker network create --driver bridge afl2-network
+#   # Verifikasi: docker network ls
+#
+# --- LANGKAH 2: Membuat Docker Volume & Folder Storage SQLite (Score 10) ---
+#   mkdir -p data/sqllite          # (Di PowerShell: mkdir -Force data\sqllite)
+#   docker volume create afl2-sqlite-backup
+#   # Verifikasi: docker volume ls
+#
+# --- LANGKAH 3: Build Semua Image dari Dockerfile Masing-Masing (Score 15 + 15) ---
+#   docker build -t afl2-sqlite-db:latest ./db
+#   docker build -t afl2-web:latest ./web
+#   docker build -t afl2-nginx-lb:latest ./nginx
+#   # Verifikasi: docker images
+#
+# --- LANGKAH 4: Jalankan Container Database SQLite (Image 1) ---
+#   # Di PowerShell (WSL Docker): gunakan path WSL atau `${PWD}` di Bash/Linux:
+#   #   Path WSL folder ini: /mnt/c/Users/galan/Downloads/tes/Microservices/AFL2/data/sqllite
+#   docker run -d `
+#     --name afl2-db `
+#     --network afl2-network `
+#     -v "/mnt/c/Users/galan/Downloads/tes/Microservices/AFL2/data/sqllite:/data/sqllite" `
+#     -v "afl2-sqlite-backup:/data/backup" `
+#     -e PORT=4000 `
+#     -e DB_FILE=/data/sqllite/users.db `
+#     --restart unless-stopped `
+#     afl2-sqlite-db:latest
+#
+# --- LANGKAH 5: Jalankan Container Web Replika 1 & Replika 2 (Image 2) ---
+#   docker run -d `
+#     --name afl2-web1 `
+#     --network afl2-network `
+#     -e PORT=3000 `
+#     -e DB_URL=http://afl2-db:4000 `
+#     -e INSTANCE_NAME=web-1 `
+#     -e SESSION_SECRET=afl2-microservice-secret-key `
+#     --restart unless-stopped `
+#     afl2-web:latest
+#
+#   docker run -d `
+#     --name afl2-web2 `
+#     --network afl2-network `
+#     -e PORT=3000 `
+#     -e DB_URL=http://afl2-db:4000 `
+#     -e INSTANCE_NAME=web-2 `
+#     -e SESSION_SECRET=afl2-microservice-secret-key `
+#     --restart unless-stopped `
+#     afl2-web:latest
+#
+# --- LANGKAH 6: Jalankan Container Load Balancer Nginx (Image 3 - Score 10) ---
+#   docker run -d `
+#     --name afl2-lb `
+#     --network afl2-network `
+#     -p 8082:80 `
+#     --restart unless-stopped `
+#     afl2-nginx-lb:latest
+#
+# --- LANGKAH 7: Cek & Uji Hasil ---
+#   docker ps                                      # Pastikan 4 container berstatus Up
+#   docker logs afl2-db                            # Cek log database SQLite
+#   curl.exe http://localhost:8082/health          # Panggil berkali-kali -> web-1 & web-2 bergantian
+#   # Buka browser: http://localhost:8082
+#
+# --- LANGKAH 8: Menghentikan & Membersihkan Semua Container CLI ---
+#   docker rm -f afl2-lb afl2-web1 afl2-web2 afl2-db
+#   docker network rm afl2-network
+#   docker volume rm afl2-sqlite-backup
+#   # Catatan: Jalankan pembersihan di atas dulu jika Anda ingin beralih dari
+#   # metode CLI 1-by-1 ke `docker compose up`, supaya tidak bentrok label Compose!
+#   # (Data utama di ./data/sqllite/users.db tetap aman tersimpan di laptop Anda.)
+# ==============================================================================
